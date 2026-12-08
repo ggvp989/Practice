@@ -1,274 +1,200 @@
-"""Веб-приложение для планирования учебных задач (Flask + SQLite)."""
-from datetime import datetime, date, timedelta
+from flask import Flask, render_template, request, redirect, url_for, abort, flash
 
-from flask import Flask, jsonify, render_template, request, abort
-
-import db
-from schedule_parser import get_schedule
-
-app = Flask(__name__)
-
-STATUSES = ("todo", "in_progress", "done")
-PROGRESS = {"todo": 0, "in_progress": 50, "done": 100}
+from database import Database, DB_NAME
+from repositories import ProjectRepository, TaskRepository, TimeRepository
+from services import TimerService, ReportService, GanttService
+from schedule_parser import ScheduleLoader
+from validation import TaskValidator
 
 
-def rows(query, args=()):
-    with db.connect() as conn:
-        return [dict(r) for r in conn.execute(query, args).fetchall()]
+class PlannerApp:
+    """Главный класс: создаёт объекты и регистрирует маршруты Flask."""
 
+    def __init__(self, db_path=DB_NAME):
+        self.flask = Flask(__name__)
+        self.flask.secret_key = "planner-учебный-проект"  # нужен для сообщений flash
+        self.db = Database(db_path)
+        self.projects = ProjectRepository(self.db)
+        self.tasks = TaskRepository(self.db)
+        self.times = TimeRepository(self.db)
+        self.timer = TimerService(self.tasks, self.times)
+        self.reports = ReportService(self.db)
+        self.gantt = GanttService(self.tasks, self.projects)
+        self.schedule = ScheduleLoader()
+        self.flask.jinja_env.filters["hm"] = ReportService.format_minutes
+        self.flask.jinja_env.filters["hms"] = ReportService.format_seconds
+        self.flask.context_processor(self.inject_active_timer)
+        self.register_routes()
 
-def execute(query, args=()):
-    with db.connect() as conn:
-        cur = conn.execute(query, args)
-        return cur.lastrowid
+    def inject_active_timer(self):
+        """Панель запущенного таймера доступна на каждой странице."""
+        return {"active_timer": self.timer.get_active()}
 
+    def register_routes(self):
+        add = self.flask.add_url_rule
+        add("/", "index", self.index)
+        add("/project/add", "add_project", self.add_project, methods=["POST"])
+        add("/project/<int:pid>", "project_page", self.project_page)
+        add("/project/<int:pid>/delete", "delete_project", self.delete_project, methods=["POST"])
+        add("/task/add", "add_task", self.add_task, methods=["POST"])
+        add("/task/<int:tid>", "task_page", self.task_page)
+        add("/task/<int:tid>/edit", "edit_task", self.edit_task, methods=["POST"])
+        add("/task/<int:tid>/delete", "delete_task", self.delete_task, methods=["POST"])
+        add("/timer/quick-start", "quick_start", self.quick_start, methods=["POST"])
+        add("/task/<int:tid>/timer/<action>", "timer_action", self.timer_action, methods=["POST"])
+        add("/task/<int:tid>/manual", "manual_time", self.manual_time, methods=["POST"])
+        add("/reports", "reports", self.reports_page)
+        add("/gantt", "gantt", self.gantt_page)
+        add("/schedule", "schedule", self.schedule_page, methods=["GET", "POST"])
 
-def body():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        abort(400, "Ожидался JSON-объект")
-    return data
+    # ---------- проекты ----------
+    def index(self):
+        data = []
+        for p in self.projects.get_all():
+            tasks = self.tasks.get_by_project(p.id)
+            done = len([t for t in tasks if t.status == "done"])
+            minutes = sum(self.times.total_minutes(t.id) for t in tasks)
+            data.append({"project": p, "tasks": len(tasks), "done": done, "minutes": minutes})
+        names = {p.id: p.name for p in self.projects.get_all()}
+        open_tasks = [(names.get(t.project_id, ""), t) for t in self.tasks.get_open()]
+        return render_template("index.html", data=data, open_tasks=open_tasks)
 
+    def add_project(self):
+        name = request.form.get("name", "").strip()
+        if name:
+            self.projects.add(name, request.form.get("description", "").strip())
+        return redirect(url_for("index"))
 
-@app.errorhandler(400)
-def bad_request(e):
-    return jsonify(error=e.description), 400
+    def delete_project(self, pid):
+        self.projects.delete(pid)
+        return redirect(url_for("index"))
 
+    def project_page(self, pid):
+        project = self.projects.get(pid)
+        if project is None:
+            abort(404)
+        tasks = self.tasks.get_by_project(pid)
+        minutes = {t.id: self.times.total_minutes(t.id) for t in tasks}
+        return render_template("project.html", project=project, tasks=tasks, minutes=minutes)
 
-@app.errorhandler(404)
-def not_found(e):
-    return jsonify(error="Не найдено"), 404
-
-
-# ---------- страница ----------
-@app.get("/")
-def index():
-    return render_template("index.html")
-
-
-# ---------- проекты ----------
-@app.get("/api/projects")
-def list_projects():
-    return jsonify(rows("SELECT * FROM projects ORDER BY id"))
-
-
-@app.post("/api/projects")
-def create_project():
-    d = body()
-    name = (d.get("name") or "").strip()
-    if not name:
-        abort(400, "Укажите название проекта")
-    pid = execute("INSERT INTO projects (name, description) VALUES (?, ?)",
-                  (name, d.get("description", "")))
-    return jsonify(rows("SELECT * FROM projects WHERE id=?", (pid,))[0]), 201
-
-
-@app.delete("/api/projects/<int:pid>")
-def delete_project(pid):
-    execute("DELETE FROM projects WHERE id=?", (pid,))
-    return "", 204
-
-
-# ---------- задачи ----------
-def validate_task(d, partial=False):
-    out = {}
-    if "title" in d or not partial:
-        title = (d.get("title") or "").strip()
-        if not title:
-            abort(400, "Укажите название задачи")
-        out["title"] = title
-    if "priority" in d or not partial:
+    # ---------- задачи ----------
+    def add_task(self):
         try:
-            pr = int(d.get("priority", 2))
-        except (TypeError, ValueError):
-            abort(400, "Приоритет должен быть числом 1–3")
-        if pr not in (1, 2, 3):
-            abort(400, "Приоритет: 1, 2 или 3")
-        out["priority"] = pr
-    if "status" in d or not partial:
-        st = d.get("status", "todo")
-        if st not in STATUSES:
-            abort(400, "Статус: todo, in_progress или done")
-        out["status"] = st
-    for key in ("start_date", "due_date"):
-        if key in d or not partial:
-            val = d.get(key) or None
-            if val:
-                try:
-                    date.fromisoformat(val)
-                except ValueError:
-                    abort(400, f"{key}: формат ГГГГ-ММ-ДД")
-            out[key] = val
-    if "notes" in d or not partial:
-        out["notes"] = d.get("notes", "")
-    if out.get("start_date") and out.get("due_date") and out["start_date"] > out["due_date"]:
-        abort(400, "Дата начала позже срока")
-    return out
-
-
-@app.get("/api/tasks")
-def list_tasks():
-    sql = """SELECT t.*, p.name AS project_name,
-                    COALESCE((SELECT SUM(duration_sec) FROM time_entries e WHERE e.task_id = t.id), 0) AS spent_sec
-             FROM tasks t JOIN projects p ON p.id = t.project_id"""
-    args = ()
-    if request.args.get("project_id"):
-        sql += " WHERE t.project_id = ?"
-        args = (request.args["project_id"],)
-    sql += " ORDER BY t.priority DESC, t.due_date IS NULL, t.due_date"
-    return jsonify(rows(sql, args))
-
-
-@app.post("/api/tasks")
-def create_task():
-    d = body()
-    if not rows("SELECT id FROM projects WHERE id=?", (d.get("project_id"),)):
-        abort(400, "Проект не найден")
-    f = validate_task(d)
-    tid = execute(
-        "INSERT INTO tasks (project_id, title, priority, status, start_date, due_date, notes) VALUES (?,?,?,?,?,?,?)",
-        (d["project_id"], f["title"], f["priority"], f["status"], f["start_date"], f["due_date"], f["notes"]))
-    return jsonify(rows("SELECT * FROM tasks WHERE id=?", (tid,))[0]), 201
-
-
-@app.patch("/api/tasks/<int:tid>")
-def update_task(tid):
-    if not rows("SELECT id FROM tasks WHERE id=?", (tid,)):
-        abort(404)
-    f = validate_task(body(), partial=True)
-    if f:
-        sets = ", ".join(f"{k}=?" for k in f)
-        execute(f"UPDATE tasks SET {sets} WHERE id=?", (*f.values(), tid))
-    return jsonify(rows("SELECT * FROM tasks WHERE id=?", (tid,))[0])
-
-
-@app.delete("/api/tasks/<int:tid>")
-def delete_task(tid):
-    execute("DELETE FROM tasks WHERE id=?", (tid,))
-    return "", 204
-
-
-# ---------- учёт времени ----------
-@app.post("/api/time")
-def add_time():
-    """Запись времени: из таймера (duration_sec) или вручную (minutes + date)."""
-    d = body()
-    if not rows("SELECT id FROM tasks WHERE id=?", (d.get("task_id"),)):
-        abort(400, "Задача не найдена")
-    manual = "minutes" in d
-    try:
-        sec = int(float(d["minutes"]) * 60) if manual else int(d.get("duration_sec", 0))
-    except (TypeError, ValueError):
-        abort(400, "Некорректная длительность")
-    if sec <= 0:
-        abort(400, "Длительность должна быть больше нуля")
-    if manual:
-        day = d.get("date") or date.today().isoformat()
-        try:
-            date.fromisoformat(day)
+            pid = int(request.form["project_id"])
         except ValueError:
-            abort(400, "date: формат ГГГГ-ММ-ДД")
-        started = f"{day} 12:00:00"
-    else:
-        started = d.get("started_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    eid = execute("INSERT INTO time_entries (task_id, started_at, duration_sec, is_manual) VALUES (?,?,?,?)",
-                  (d["task_id"], started, sec, int(manual)))
-    return jsonify(rows("SELECT * FROM time_entries WHERE id=?", (eid,))[0]), 201
+            abort(400)
+        if self.projects.get(pid) is None:
+            abort(404)
+        title = request.form.get("title", "").strip()
+        if title:
+            start, due, error = TaskValidator.dates(request.form.get("start_date"),
+                                                    request.form.get("due_date"))
+            if error:
+                flash(error)
+                return redirect(url_for("project_page", pid=pid))
+            self.tasks.add(pid, title, TaskValidator.priority(request.form.get("priority"), 2),
+                           start, due, request.form.get("notes", "").strip())
+        return redirect(url_for("project_page", pid=pid))
 
+    def task_page(self, tid):
+        task = self.tasks.get(tid)
+        if task is None:
+            abort(404)
+        project = self.projects.get(task.project_id)
+        return render_template("task.html", task=task, project=project,
+                               entries=self.times.get_by_task(tid),
+                               total=self.times.total_minutes(tid),
+                               elapsed=self.timer.elapsed(tid))
 
-@app.get("/api/time")
-def list_time():
-    sql = """SELECT e.*, t.title AS task_title FROM time_entries e
-             JOIN tasks t ON t.id = e.task_id"""
-    args = ()
-    if request.args.get("task_id"):
-        sql += " WHERE e.task_id = ?"
-        args = (request.args["task_id"],)
-    return jsonify(rows(sql + " ORDER BY e.started_at DESC LIMIT 200", args))
+    def edit_task(self, tid):
+        task = self.tasks.get(tid)
+        if task is None:
+            abort(404)
+        start, due, error = TaskValidator.dates(request.form.get("start_date"),
+                                                request.form.get("due_date"))
+        if error:
+            flash(error)
+            return redirect(url_for("task_page", tid=tid))
+        title = request.form.get("title", "").strip() or task.title
+        self.tasks.update(tid, title,
+                          TaskValidator.priority(request.form.get("priority"), task.priority),
+                          TaskValidator.status(request.form.get("status"), task.status),
+                          start, due, request.form.get("notes", "").strip())
+        return redirect(url_for("task_page", tid=tid))
 
+    def delete_task(self, tid):
+        task = self.tasks.get(tid)
+        if task is None:
+            abort(404)
+        self.tasks.delete(tid)
+        return redirect(url_for("project_page", pid=task.project_id))
 
-@app.delete("/api/time/<int:eid>")
-def delete_time(eid):
-    execute("DELETE FROM time_entries WHERE id=?", (eid,))
-    return "", 204
+    # ---------- учёт времени ----------
+    def _back(self, default):
+        """Вернуться на страницу, с которой нажали кнопку (только свой сайт)."""
+        target = request.form.get("next", "")
+        if target.startswith("/") and not target.startswith("//"):
+            return redirect(target)
+        return redirect(default)
 
+    def _start_timer(self, tid):
+        """Запустить таймер; для выполненной задачи вместо этого показать сообщение."""
+        if self.tasks.get(tid).status == "done":
+            flash("Задача выполнена: таймер для неё не запускается")
+            return
+        self.timer.start(tid)
 
-# ---------- отчёты ----------
-@app.get("/api/reports/time")
-def report_time():
-    """Статистика по дням или неделям: ?group=day|week&project_id=."""
-    group = request.args.get("group", "day")
-    if group not in ("day", "week"):
-        abort(400, "group: day или week")
-    key = "date(e.started_at)" if group == "day" else "strftime('%Y-W%W', e.started_at)"
-    sql = f"""SELECT {key} AS period, SUM(e.duration_sec) AS seconds
-              FROM time_entries e JOIN tasks t ON t.id = e.task_id"""
-    args = ()
-    if request.args.get("project_id"):
-        sql += " WHERE t.project_id = ?"
-        args = (request.args["project_id"],)
-    sql += " GROUP BY period ORDER BY period"
-    return jsonify(rows(sql, args))
+    def timer_action(self, tid, action):
+        if self.tasks.get(tid) is None:
+            abort(404)
+        if action == "start":
+            self._start_timer(tid)
+        elif action == "pause":
+            self.timer.pause(tid)
+        elif action == "stop":
+            self.timer.stop(tid)
+        else:
+            abort(404)
+        return self._back(url_for("task_page", tid=tid))
 
+    def quick_start(self):
+        """Запуск таймера с главной страницы: задача выбирается из списка."""
+        try:
+            tid = int(request.form.get("task_id", ""))
+        except ValueError:
+            return redirect(url_for("index"))
+        if self.tasks.get(tid) is not None:
+            self._start_timer(tid)
+        return self._back(url_for("index"))
 
-@app.get("/api/reports/projects")
-def report_projects():
-    return jsonify(rows("""
-        SELECT p.id, p.name,
-               COUNT(DISTINCT t.id) AS tasks,
-               COUNT(DISTINCT CASE WHEN t.status='done' THEN t.id END) AS done,
-               COALESCE(SUM(e.duration_sec), 0) AS seconds
-        FROM projects p
-        LEFT JOIN tasks t ON t.project_id = p.id
-        LEFT JOIN time_entries e ON e.task_id = t.id
-        GROUP BY p.id ORDER BY seconds DESC"""))
+    def manual_time(self, tid):
+        try:
+            minutes = int(request.form.get("minutes", 0))
+        except ValueError:
+            minutes = 0
+        day = request.form.get("day", "")
+        if day:
+            self.timer.add_manual(tid, day, minutes)
+        return redirect(url_for("task_page", tid=tid))
 
+    # ---------- отчёты, Гант, расписание ----------
+    def reports_page(self):
+        return render_template("reports.html", by_day=self.reports.by_day(),
+                               by_week=self.reports.by_week(),
+                               by_project=self.reports.by_project())
 
-# ---------- диаграмма Ганта ----------
-@app.get("/api/gantt")
-def gantt():
-    """Задачи в формате Frappe Gantt (только те, у которых есть сроки)."""
-    out = []
-    for t in rows("""SELECT t.*, p.name AS project_name FROM tasks t
-                     JOIN projects p ON p.id = t.project_id
-                     WHERE t.due_date IS NOT NULL ORDER BY t.start_date, t.due_date"""):
-        start = t["start_date"] or t["due_date"]
-        out.append({
-            "id": f"t{t['id']}",
-            "name": f"{t['project_name']}: {t['title']}",
-            "start": start,
-            "end": t["due_date"],
-            "progress": PROGRESS[t["status"]],
-            "custom_class": f"prio-{t['priority']}",
-        })
-    return jsonify(out)
+    def gantt_page(self):
+        return render_template("gantt.html", gantt=self.gantt.build())
 
-
-# ---------- расписание ----------
-@app.get("/api/schedule")
-def schedule():
-    try:
-        return jsonify(get_schedule(request.args.get("url")))
-    except Exception as exc:  # сеть, кодировка, вёрстка
-        return jsonify(error=f"Не удалось получить расписание: {exc}"), 502
-
-
-@app.post("/api/schedule/import")
-def schedule_import():
-    """Создаёт в проекте «Расписание» по задаче на каждое занятие."""
-    try:
-        lessons = get_schedule(body().get("url"))
-    except Exception as exc:
-        return jsonify(error=f"Не удалось получить расписание: {exc}"), 502
-    found = rows("SELECT id FROM projects WHERE name='Расписание'")
-    pid = found[0]["id"] if found else execute(
-        "INSERT INTO projects (name, description) VALUES ('Расписание', 'Импорт занятий')")
-    for item in lessons:
-        execute("INSERT INTO tasks (project_id, title, priority, status, notes) VALUES (?,?,?,?,?)",
-                (pid, f"{item['subject']}", 1, "todo", f"{item['day']}, {item['time']}, {item['room']}"))
-    return jsonify(imported=len(lessons)), 201
+    def schedule_page(self):
+        source = request.form.get("source", "").strip() or "sample_schedule.html"
+        lessons, error = [], None
+        try:
+            lessons = self.schedule.get_lessons(source)
+        except Exception as e:
+            error = "Не удалось загрузить страницу: %s" % e
+        return render_template("schedule.html", lessons=lessons, source=source, error=error)
 
 
 if __name__ == "__main__":
-    db.init_db()
-    app.run(debug=True)
+    PlannerApp().flask.run(debug=True)

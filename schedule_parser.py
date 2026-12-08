@@ -1,58 +1,58 @@
-"""Упрощённая интеграция с расписанием: разбор одной HTML-страницы.
-
-Парсер универсальный: берёт все строки таблиц и вытаскивает текст ячеек.
-Под свою страницу расписания поправьте parse_schedule() (см. TODO).
-"""
-import os
-import re
-
-import requests
-from bs4 import BeautifulSoup
-
-SCHEDULE_URL = os.environ.get("SCHEDULE_URL", "")  # ссылка на страницу расписания
-LOCAL_SAMPLE = os.path.join(os.path.dirname(__file__), "sample_schedule.html")
+from html.parser import HTMLParser
+from urllib.request import urlopen
 
 
-def load_html(url=None):
-    """Скачивает страницу. Если URL не задан — берёт локальный пример."""
-    url = url or SCHEDULE_URL
-    if not url:
-        with open(LOCAL_SAMPLE, encoding="utf-8") as f:
-            return f.read()
-    resp = requests.get(url, timeout=10)
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding
-    return resp.text
+class ScheduleParser(HTMLParser):
+    """Разбирает одну HTML-страницу и вытаскивает строки таблицы расписания.
 
-
-def parse_schedule(html):
-    """Возвращает список занятий: [{day, time, subject, room}].
-
-    TODO: если на вашей странице другая вёрстка, поменяйте селекторы ниже
-    (например soup.select("div.lesson")) и порядок колонок.
+    Ожидается, что расписание лежит в обычной таблице <table>,
+    а в каждой строке <tr> ячейки идут так: день, время, предмет, аудитория.
     """
-    soup = BeautifulSoup(html, "html.parser")
-    lessons = []
-    day = ""
-    for row in soup.select("table tr"):
-        cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)) for c in row.find_all(["td", "th"])]
-        if not cells or row.find("th"):
-            # строка-заголовок: иногда содержит название дня недели
-            if cells and len(cells) == 1:
-                day = cells[0]
-            continue
-        if len(cells) == 1:
-            day = cells[0]
-            continue
-        if len(cells) >= 3:
-            lessons.append({
-                "day": day,
-                "time": cells[0],
-                "subject": cells[1],
-                "room": cells[2],
-            })
-    return lessons
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self._row = None
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = ""
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell += data
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            self._row.append(self._cell.strip())
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
 
 
-def get_schedule(url=None):
-    return parse_schedule(load_html(url))
+class ScheduleLoader:
+    """Загружает страницу (по ссылке или из файла) и возвращает занятия."""
+
+    def load_html(self, source):
+        if source.startswith("http://") or source.startswith("https://"):
+            with urlopen(source, timeout=10) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        with open(source, encoding="utf-8") as f:
+            return f.read()
+
+    def get_lessons(self, source):
+        parser = ScheduleParser()
+        parser.feed(self.load_html(source))
+        lessons = []
+        for row in parser.rows:
+            # заголовок таблицы пропускаем, строки с недостатком ячеек тоже
+            if len(row) < 4 or row[0].lower() == "день":
+                continue
+            lessons.append({"day": row[0], "time": row[1],
+                            "subject": row[2], "room": row[3]})
+        return lessons
